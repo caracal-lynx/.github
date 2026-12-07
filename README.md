@@ -12,7 +12,7 @@ for content that should only apply to private repos.
 
 | Path | Purpose |
 |---|---|
-| `.github/workflows/node-ci.yml` | Reusable CI for Node/TypeScript packages — lint, format, typecheck, test (matrix), build, audit, changeset gate, branch name, and (pnpm) release-age excludes, all behind `ci / CI success` |
+| `.github/workflows/node-ci.yml` | Reusable CI for Node/TypeScript packages — one **Checks** job (branch name, (pnpm) release-age excludes, format, lint, typecheck, build, changeset gate, audit), the **Test** matrix, and `ci / CI success` over both |
 | `.github/workflows/node-release.yml` | Reusable release flow — Changesets PR + npm publish via Trusted Publishing (OIDC) |
 | `renovate-config.json` | Shared Renovate preset (extend with `local>caracal-lynx/.github:renovate-config`) |
 | `workflow-templates/` | Templates that appear in the "New workflow" picker for every org repo |
@@ -92,9 +92,34 @@ omitting it silently pinned a consumer below every current repo's `engines.node`
 **Required scripts in the consumer's `package.json`:** `lint`, `typecheck`,
 `build`, `test` (and `test:cov` if `coverage: true`).
 
+### Job layout: why one Checks job
+
+From the release after v1.23.0, node-ci runs **three jobs**, not ten: `Checks`, `Test (<os>)` and
+`CI success`. The required context `ci / CI success` is unchanged, so no ruleset needs editing.
+
+GitHub bills each job rounded **up** to a whole minute, and seven of the old jobs repeated
+checkout and a frozen install to run 5–80 seconds of work. A data-gubbins PR run was billed
+13.1 minutes for 6.7 minutes of runtime (caracal-lynx/claude-context,
+`caracal-lynx/ci-minutes-review-2026-12-07.md`, R1).
+
+- **Every gate still reports.** The steps after the install run under `!cancelled()`, so a lint
+  failure does not hide a typecheck failure. Open the `Checks` job and read the failing step's
+  name, which is what the job name used to tell you.
+- **Cheap gates still fail fast.** Branch name and release-age excludes run before the install.
+- **Trade-off:** lint, typecheck and build no longer run in parallel with each other. The test
+  job was already the long pole, so wall-clock time barely moves.
+
+### Changesets release PRs: `light-release-pr`
+
+Set `light-release-pr: true` and a PR whose head branch starts with `changeset-release/` runs
+only the frozen install, format check, security audit and branch-name check. Lint, typecheck,
+build and test are skipped (a skipped job counts as success in `ci / CI success`). That PR only
+bumps versions and rewrites changelogs on code `master`-push CI has already tested, yet it is
+rebuilt every time `master` moves: data-gubbins' ran 151 times in two months. Default `false`.
+
 ### pnpm: new version-pinned release-age excludes fail CI
 
-With `package-manager: pnpm`, the **Release-age excludes** job, which is part of `ci / CI success`,
+With `package-manager: pnpm`, the **Release-age excludes** step of the `Checks` job, which is part of `ci / CI success`,
 fails any PR that adds a `name@version` entry to `minimumReleaseAgeExclude` in
 `pnpm-workspace.yaml` (DAG-380). An entry like that switches pnpm's release-age gate off
 for that version in every `--frozen-lockfile` install. With `minimumReleaseAgeStrict: false`

@@ -85,6 +85,16 @@ on:
           something like '^(packages|tools)/[^/]+/(src/|package\.json)'.
         type: string
         default: '^src/'
+      light-release-pr:
+        description: >-
+          On a changesets release PR (head branch changeset-release/*), run only the checks that
+          release PR can break: frozen install, format check, security audit, branch name. Lint,
+          typecheck, build and test are skipped, because the PR only bumps versions and rewrites
+          changelogs on code that master-push CI has already tested. data-gubbins' release PR ran
+          the full suite 151 times in two months (R3 of the 2026-12-07 CI minutes review).
+          Default false, so existing consumers are unaffected until they opt in.
+        type: boolean
+        default: false
     secrets:
       NPM_READ_TOKEN:
         required: false
@@ -98,25 +108,214 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
-    name: Lint
-    if: ${{ inputs.run-lint }}
+  # Job layout (2026-12-07, R1 of the CI minutes review in caracal-lynx/claude-context).
+  #
+  # Until v1.23.0 this workflow ran ten jobs: lint, format, typecheck, build, security,
+  # changeset-required, branch-name, release-age-excludes, the test matrix and ci-success.
+  # GitHub bills every job rounded UP to a whole minute, and seven of those jobs repeated
+  # checkout + pnpm setup + a frozen install to run 5-80 seconds of work. A data-gubbins PR
+  # run was billed 13.1 minutes for 6.7 minutes of actual runtime, and node-ci was ~58% of
+  # all the org's Actions minutes.
+  #
+  # Now: one `checks` job (one checkout, one install, every gate as a step), the `test`
+  # matrix, and `ci-success`. The required context `ci / CI success` is unchanged.
+  #
+  # Two properties of the old layout are kept on purpose:
+  #   - Every gate still reports. Each step after the install runs under `!cancelled()`,
+  #     so a lint failure does not hide a typecheck failure; the job fails if any step did.
+  #     The step name in the log says which gate failed, as the job name used to.
+  #   - Fast feedback on cheap gates. Branch name and release-age excludes run first,
+  #     before the install, so a bad branch name still shows within seconds.
+  # What is lost: lint, typecheck and build no longer run in parallel. The test job was
+  # already the long pole (~2 min on data-gubbins), so wall-clock time barely moves.
+  checks:
+    name: Checks
     runs-on: ubuntu-latest
     steps:
+      - name: Check branch name against the naming standard
+        # Enforces git/branch-naming-standard.md (caracal-lynx/standards). PR-only:
+        # a push to master has no head ref, and the default branch is exempt anyway.
+        # First step, before checkout, so a bad name fails in seconds (it used to be its
+        # own job for the same reason).
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: pwsh
+        # pwsh, not bash, on purpose: the pre-push hook in each repo runs this same
+        # pattern under .NET regex. One dialect, two copies that can be diffed
+        # literally. A grep -P port would drift on the (?i:) group first.
+        env:
+          # Never interpolate ${{ github.head_ref }} straight into the script body.
+          # Git allows quotes, backticks and $ in a ref name, so a branch could inject
+          # PowerShell. Through env: it is data.
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          $branch = $env:HEAD_REF
+
+          # Bots name their own branches. Exempt each one explicitly on the day it is
+          # installed (standard section 7) rather than skipping every bot author:
+          # an explicit list fails CLOSED, so a new bot's PRs go red and someone adds
+          # the prefix. Skipping on user.type == 'Bot' would fail open and silently
+          # exempt every future bot from the standard.
+          #   renovate/**          - Renovate (Mend app)
+          #   changeset-release/** - changesets/action, via the caracal-lynx-releaser
+          #                          app. 9 of the last 100 data-gubbins PRs. Without
+          #                          this, every release PR reds the required check.
+          $botPrefixes = @('renovate/*', 'changeset-release/*')
+
+          $pattern = '^(?:(?:feat|feature|fix|perf|hotfix)/(?i:DAG|BCG)-\d+-[a-z0-9][a-z0-9._-]*|(?:refactor|docs|test|chore|ci|spike)/(?:(?i:DAG|BCG)-\d+-)?[a-z0-9][a-z0-9._-]*|release/v\d+\.\d+\.\d+)$'
+
+          foreach ($p in $botPrefixes) {
+            if ($branch -like $p) {
+              Write-Host "Branch '$branch' matches the bot prefix '$p' - exempt."
+              exit 0
+            }
+          }
+
+          # -cnotmatch, not -notmatch: PowerShell matches case-INSENSITIVELY by
+          # default, which would leave the lower-case slug rule and the closed prefix
+          # list unenforced. Only the issue key is deliberately lax, via (?i:).
+          if ($branch -cnotmatch $pattern) {
+            Write-Host "::error::Branch '$branch' does not match the branch naming standard."
+            Write-Host "  feat|feature|fix|perf|hotfix  require an issue key:  feat/DAG-142-parquet-writer"
+            Write-Host "  refactor|docs|test|chore|ci|spike             key optional"
+            Write-Host "  release/v1.4.0"
+            Write-Host "  Slug must be lower case. See caracal-lynx/standards git/branch-naming-standard.md."
+            exit 1
+          }
+
+          Write-Host "Branch '$branch' matches the naming standard."
+
       - uses: actions/checkout@v7
+        with:
+          # Full history only where a PR gate diffs against the base branch
+          # (release-age excludes, changeset required). Pushes need only the tip.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          # Strings, not numbers: in an Actions expression 0 is falsy, so `cond && 0 || 1`
+          # always yields 1. A non-empty string is truthy.
+      - name: Reject new version-pinned minimumReleaseAgeExclude entries
+        # DAG-380. Fails a PR that ADDS a version-pinned entry (`name@version`) to
+        # minimumReleaseAgeExclude in pnpm-workspace.yaml, unless Renovate opened the PR
+        # or it carries the `release-age-exclude-approved` label.
+        #
+        # Why: pnpm 12 repos run with minimumReleaseAgeStrict: false (DAG-376), because
+        # strict mode rejects the `pnpm update --no-save` that Renovate runs for every
+        # in-range update. Without strict mode, a LOCAL `pnpm install` or `pnpm add` that
+        # has to pick a version younger than minimumReleaseAge installs it and writes
+        # `name@version` into minimumReleaseAgeExclude, without a prompt. Once that line is
+        # committed, the `--frozen-lockfile` install below reads the same exclude list and
+        # accepts the too-young version. The DAG-206 age gate is switched off for that
+        # package and nothing goes red. Only this step sees it.
+        #
+        # Deliberately NOT flagged:
+        #   - Pattern entries such as `@caracal-lynx/*`: hand-written policy, not pnpm output.
+        #   - Entries already on the base branch: only what this PR adds is checked.
+        #   - Renovate's PRs. From its pnpm runs Renovate commits only the lockfile, plus
+        #     a commented `name@version` entry on vulnerability-alert upgrades whose fix is
+        #     younger than the gate (updatePnpmWorkspace in renovate's
+        #     lib/modules/manager/npm/artifacts.ts). That entry is the intended exemption.
+        #     The author is matched on the exact login `renovate[bot]` (the `user.login`
+        #     on data-gubbins#148 and sluice-client-eribe#140), NOT on user.type == 'Bot'.
+        #     That check would fail open for every future bot, for the same reason
+        #     the branch-name step keeps an explicit prefix list.
+        #
+        # Runs before the install: it needs only yq, which ships on ubuntu-latest.
+        #
+        # The label is read from the event payload, so after labelling, PUSH A NEW COMMIT
+        # (an empty one is fine). Adding a label does not start a run, because `labeled`
+        # is not a default pull_request activity type. Re-running the failed job does not
+        # help either: a re-run reuses the original event, and that event has no label.
+        # Verified on sluice-client-eribe#141, where attempt 2 failed exactly as attempt 1
+        # did.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.package-manager == 'pnpm' }}
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+          # Through env:, never interpolated into the script body (see branch-name).
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'release-age-exclude-approved') }}
+          WORKSPACE_FILE: pnpm-workspace.yaml
+        run: |
+          set -euo pipefail
+
+          # First, so this repo's Smoke run proves yq exists even though the fixture
+          # has no pnpm-workspace.yaml and exits at the next check.
+          echo "yq: $(yq --version)"
+
+          if [ ! -f "$WORKSPACE_FILE" ]; then
+            echo "No $WORKSPACE_FILE at the PR head, so there is no exclude list to check."
+            exit 0
+          fi
+
+          # One entry per line, trimmed, blanks dropped, sorted for comm. `// []`
+          # covers a missing key and an empty file alike.
+          entries() {
+            yq '(.minimumReleaseAgeExclude // []) | .[]' \
+              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' \
+              | sort -u
+          }
+
+          head_list=$(entries < "$WORKSPACE_FILE")
+          base_list=""
+          if git cat-file -e "origin/${BASE}:${WORKSPACE_FILE}" 2>/dev/null; then
+            base_list=$(git show "origin/${BASE}:${WORKSPACE_FILE}" | entries)
+          fi
+
+          added=$(comm -13 <(printf '%s\n' "$base_list" | sed '/^$/d') \
+                           <(printf '%s\n' "$head_list" | sed '/^$/d'))
+
+          # Version-pinned means an `@` after the package name: `left-pad@1.3.0`,
+          # `@scope/pkg@1.0.0 || 1.0.1`. `@caracal-lynx/*` and bare `left-pad` are not.
+          pinned=$(grep -E '^@?[^@]+@' <<<"$added" || true)
+
+          if [ -z "$pinned" ]; then
+            echo "This PR adds no version-pinned entries to minimumReleaseAgeExclude."
+            exit 0
+          fi
+
+          echo "Version-pinned entries this PR adds to minimumReleaseAgeExclude:"
+          while IFS= read -r entry; do printf '  %s\n' "$entry"; done <<<"$pinned"
+
+          if [ "$PR_AUTHOR" = "renovate[bot]" ]; then
+            echo "::notice title=Release-age excludes::Renovate opened this PR. Its vulnerability-alert updates add these entries on purpose; review them with the fix."
+            exit 0
+          fi
+
+          if [ "$APPROVED" = "true" ]; then
+            echo "::notice title=Release-age excludes::Allowed by the release-age-exclude-approved label. The PR description must say why each entry is needed."
+            exit 0
+          fi
+
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            line=$(grep -nF -- "$entry" "$WORKSPACE_FILE" | head -n 1 | cut -d: -f1 || true)
+            echo "::error file=${WORKSPACE_FILE},line=${line:-1},title=New version-pinned release-age exclude::'${entry}' switches off the release-age gate for that version, in CI too: every --frozen-lockfile install accepts it even if it is younger than minimumReleaseAge. pnpm adds entries like this without asking when a local install has to pick a too-young version, because minimumReleaseAgeStrict is false (DAG-376). Remove it and let the version mature. If it is deliberate, say why in the PR, add the release-age-exclude-approved label, then push a new commit (an empty one is fine). Re-running this job will not work: a re-run reuses the original event, which has no label."
+          done <<<"$pinned"
+          exit 1
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
+        if: ${{ !cancelled() && inputs.package-manager == 'pnpm' }}
       - uses: actions/setup-node@v7
+        if: ${{ !cancelled() }}
         with:
           node-version: ${{ inputs.node-version }}
           node-version-file: ${{ inputs.node-version-file }}
           cache: ${{ inputs.package-manager }}
           registry-url: https://registry.npmjs.org
       - name: Install dependencies
+        id: install
+        if: ${{ !cancelled() }}
         run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
-      - name: Run lint
+      - name: Format check
+        # Opt-in (run-format-check). A separate step from lint on purpose: [LINT-03] keeps
+        # Prettier out of ESLint, so a formatting failure names itself rather than arriving
+        # as a lint error. The repo is expected to pin line endings via .gitattributes.
+        # Runs on the changesets release PR too: changesets writes CHANGELOG.md, and
+        # Prettier can disagree with it.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.run-format-check }}
+        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm format:check' || 'npm run format:check' }}
+      - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.run-lint && !(inputs.light-release-pr && startsWith(github.head_ref, 'changeset-release/')) }}
         run: ${{ inputs.package-manager == 'pnpm' && 'pnpm lint' || 'npm run lint' }}
         env:
           # Lint scripts may call the GitHub REST API (data-gubbins'
@@ -129,108 +328,17 @@ jobs:
           # already persisted the same token into .git/config for this job, so lint
           # code gains no access it did not already have.
           GH_TOKEN: ${{ github.token }}
-
-  format:
-    name: Format check
-    # Opt-in (run-format-check). Separate from lint on purpose: [LINT-03] keeps Prettier
-    # out of ESLint, so a formatting failure should name itself rather than arrive as a
-    # lint error. Runs on ubuntu only — formatting is platform-independent, and the repo
-    # is expected to pin line endings via .gitattributes so a Windows clone agrees.
-    if: ${{ inputs.run-format-check }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-          cache: ${{ inputs.package-manager }}
-          registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
-      - name: Run format check
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm format:check' || 'npm run format:check' }}
-
-  typecheck:
-    name: Typecheck
-    if: ${{ inputs.run-typecheck }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-          cache: ${{ inputs.package-manager }}
-          registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
-      - name: Run typecheck
+      - name: Typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.run-typecheck && !(inputs.light-release-pr && startsWith(github.head_ref, 'changeset-release/')) }}
         run: ${{ inputs.package-manager == 'pnpm' && 'pnpm typecheck' || 'npm run typecheck' }}
-
-  test:
-    name: Test (${{ matrix.os }})
-    if: ${{ inputs.run-test }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.os-matrix) }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-          cache: ${{ inputs.package-manager }}
-          registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
-      - name: Run tests
-        run: ${{ inputs.coverage && (inputs.package-manager == 'pnpm' && 'pnpm test:cov' || 'npm run test:cov') || (inputs.package-manager == 'pnpm' && 'pnpm test' || 'npm test') }}
-      - name: Upload coverage
-        if: inputs.coverage && matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage
-          path: coverage/
-
-  build:
-    name: Build
-    if: ${{ inputs.run-build }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-          cache: ${{ inputs.package-manager }}
-          registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
       - name: Build
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.run-build && !(inputs.light-release-pr && startsWith(github.head_ref, 'changeset-release/')) }}
         run: ${{ inputs.package-manager == 'pnpm' && 'pnpm build' || 'npm run build' }}
       - name: Assert dist is non-empty
         # Skipped for workspace monorepos (require-dist: false) — their build output lives under
         # each package, so a root dist/ never exists and this would fail every run.
-        if: ${{ inputs.require-dist }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.require-dist }}
         shell: bash
         run: |
           if [ ! -d dist ] || [ -z "$(ls -A dist 2>/dev/null)" ]; then
@@ -238,152 +346,10 @@ jobs:
             exit 1
           fi
           echo "dist/ contents: $(find dist -type f | wc -l) files"
-
-  security:
-    name: Security audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      # No cache on this job: it runs only `audit` (no install), so there is no
-      # package-manager store to cache. With pnpm the setup-node cache-save step
-      # then errors on a cold store ("Path Validation Error") and fails the job.
-      # See DAG-141.
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-      - name: npm audit — production dependencies (blocking)
-        # DAG-373. Both `pnpm audit` and `npm audit` exit 1 for "found a blocking
-        # advisory" AND for "could not reach the advisory service", so an npm incident
-        # presented as a security failure. On 2026-09-04 that failed PR #145 three
-        # times in 40 minutes and then reddened data-gubbins' master for ~28h, while
-        # the same command run locally in the same window exited 0.
-        #
-        # Three outcomes, tested in this order:
-        #
-        #   1. VERDICT. Every audit that reached the service prints "vulnerabilit(y|ies)".
-        #      Exit 1, not retried: a finding does not go away if you ask again.
-        #   2. TRANSPORT. The output carries a positive network signature (`transport`
-        #      below), or `timeout` killed the attempt. Retried.
-        #   3. NEITHER. The audit never ran — a missing lockfile, an option the package
-        #      manager no longer accepts, a config error. Exit 1 at once, not retried.
-        #
-        # v1.19.0 keyed on the verdict alone, so (3) fell into (2): a missing lockfile was
-        # retried for ~8 minutes and then blamed on npm's status page. pnpm 12 rejects
-        # unknown flags outright, so a flag rename in a Renovate-merged pnpm major would
-        # have read as an npm outage across the whole fleet (DAG-377). The cost of the
-        # split is deliberate: a transport error class missing from the pattern now fails
-        # on its first attempt instead of being retried — still closed, and the message
-        # says where to add it.
-        #
-        # FAIL CLOSED, and this is the property that matters: ALL THREE failure branches
-        # exit 1. Misclassification costs retries or a less precise message — it can
-        # never turn a red gate green. [SEC-05] is intact; the step only explains itself
-        # better. Do NOT add `|| true` or `continue-on-error` here (DAG-373, "Explicitly
-        # not the fix").
-        #
-        # The retry shape resolves DAG-373's own tension between "retry longer" (1)
-        # and "fail fast" (3): each ATTEMPT is capped below pnpm's ~4-minute internal
-        # budget, and the time is spent on MORE attempts across a wider window
-        # instead. An audit that succeeds on pnpm's first internal retry takes ~72s,
-        # so 120s keeps every realistic success and truncates the doomed ones.
-        shell: bash
-        env:
-          AUDIT_CMD: ${{ inputs.package-manager == 'pnpm' && 'pnpm audit --prod --audit-level=high' || 'npm audit --omit=dev --audit-level=high' }}
-          ATTEMPTS: "3"
-          ATTEMPT_TIMEOUT: "120"
-        run: |
-          # Indexed per attempt; the `:-` default keeps this correct if ATTEMPTS grows.
-          backoff=(30 60)
-
-          # Positive evidence that the advisory service was not reached. Captured from real
-          # output on 2026-09-11 (DAG-377) unless marked otherwise:
-          #   pnpm 12  ERR_PNPM_AUDIT_BAD_RESPONSE — HTTP 503 and TCP connect refused alike
-          #   pnpm 11  "error (503)" retry lines, TimeoutError — DAG-373's CI log, 2026-09-04
-          #   npm 11   "audit endpoint returned an error" — HTTP 503 and ECONNREFUSED alike
-          #   Node     errno names and "socket hang up" — listed, not each reproduced
-          transport='ERR_PNPM_AUDIT_BAD_RESPONSE|error \(5[0-9]{2}\)|TimeoutError|audit endpoint returned an error|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|socket hang up'
-
-          for i in $(seq 1 "$ATTEMPTS"); do
-            echo "::group::Audit attempt $i of $ATTEMPTS — $AUDIT_CMD"
-            set +e
-            out=$(timeout --kill-after=15s "${ATTEMPT_TIMEOUT}s" bash -c "$AUDIT_CMD" 2>&1)
-            code=$?
-            set -e
-            printf '%s\n' "$out"
-            echo "::endgroup::"
-
-            if [ "$code" -eq 0 ]; then
-              echo "Production dependencies are clean at the blocking threshold (high)."
-              exit 0
-            fi
-
-            # Herestring, not a pipe: under `pipefail` a `printf | grep -q` pipeline
-            # reports grep's early exit as SIGPIPE (141) and the match is lost.
-            if grep -qi 'vulnerabilit' <<<"$out"; then
-              echo "::error title=Blocking advisory in production dependencies::The advisory service answered and reported a vulnerability at or above 'high' in production dependencies (exit $code). This is a real finding [SEC-05] — patch, bump, or add a bounded override. Do not bypass this gate."
-              exit 1
-            fi
-
-            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
-              reason="produced no response within ${ATTEMPT_TIMEOUT}s"
-            elif grep -qiE "$transport" <<<"$out"; then
-              reason="could not reach the advisory service (exit $code)"
-            else
-              echo "::error title=Audit did not run::'$AUDIT_CMD' exited $code with neither a verdict nor a recognised network error, so the production dependency tree is UNVERIFIED. Not retried: this looks deterministic, and re-running would only delay the same failure. The cause is in the output above — typically a missing lockfile, or an option the package manager no longer accepts after an upgrade. If it is in fact a network error, add its signature to the transport pattern in node-ci.yml (DAG-377)."
-              exit 1
-            fi
-            echo "::warning title=Advisory service did not answer::Attempt $i $reason. Treating this as transport, not as a security finding."
-
-            if [ "$i" -lt "$ATTEMPTS" ]; then
-              wait_for="${backoff[$((i - 1))]:-60}"
-              echo "Retrying in ${wait_for}s."
-              sleep "$wait_for"
-            fi
-          done
-
-          echo "::error title=Could not reach the npm advisory service::Ran '$AUDIT_CMD' $ATTEMPTS times and never got a verdict, so the production dependency tree is UNVERIFIED. This is NOT a report of a vulnerability. Check https://status.npmjs.org, then re-run this job. If npm is healthy and this persists, the failure is real — see DAG-373."
-          exit 1
-
-      - name: npm audit — full dependency tree (report-only, non-blocking)
-        # Dev/build-tool CVEs are surfaced here for visibility (and tracked by
-        # Renovate vulnerabilityAlerts) but do NOT block releases — only vulns
-        # in shipped/production deps gate. See DAG-67.
-        #
-        # Capped by the same per-attempt timeout but deliberately NOT retried: this
-        # step is advisory. Before DAG-373 it ran after the blocking step and burned a
-        # further ~4 minutes against an endpoint already known to be unreachable.
-        if: always()
-        shell: bash
-        env:
-          AUDIT_CMD: ${{ inputs.package-manager == 'pnpm' && 'pnpm audit --audit-level=high' || 'npm audit --audit-level=high' }}
-        run: timeout --kill-after=15s 120s bash -c "$AUDIT_CMD" || true
-
-  changeset-required:
-    name: Changeset required
-    # Gates src/ changes on a Changesets entry for published libraries. Skipped
-    # unless the consumer sets require-changeset: true. See DAG-63.
-    if: ${{ inputs.require-changeset && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'changeset-release/') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: inputs.package-manager == 'pnpm'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ inputs.node-version }}
-          node-version-file: ${{ inputs.node-version-file }}
-          cache: ${{ inputs.package-manager }}
-          registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
+      # Gates src/ changes on a Changesets entry for published libraries. Skipped
+      # unless the consumer sets require-changeset: true. See DAG-63.
       - name: Verify a changeset is present when the published surface changes
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.require-changeset && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'changeset-release/') }}
         shell: bash
         env:
           PM: ${{ inputs.package-manager }}
@@ -605,184 +571,153 @@ jobs:
             npx --no-install changeset status --since="origin/${BASE}" --verbose
           fi
 
-  branch-name:
-    name: Branch name
-    # Enforces git/branch-naming-standard.md (caracal-lynx/standards). PR-only:
-    # a push to master has no head ref, and the default branch is exempt anyway.
-    #
-    # Why a separate job rather than a step inside ci-success, which is where the
-    # node-version guard lives: ci-success `needs:` every other job, so a step there
-    # reports a bad branch name only after the whole matrix has run. This job names
-    # itself in the checks list in about ten seconds. The reason the node-version
-    # guard is inline — that a guard job would serialise the start of every run —
-    # does not apply here, because nothing `needs:` this job except ci-success.
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check branch name against the naming standard
-        shell: pwsh
-        # pwsh, not bash, on purpose: the pre-push hook in each repo runs this same
-        # pattern under .NET regex. One dialect, two copies that can be diffed
-        # literally. A grep -P port would drift on the (?i:) group first.
-        env:
-          # Never interpolate ${{ github.head_ref }} straight into the script body.
-          # Git allows quotes, backticks and $ in a ref name, so a branch could inject
-          # PowerShell. Through env: it is data.
-          HEAD_REF: ${{ github.head_ref }}
-        run: |
-          $branch = $env:HEAD_REF
-
-          # Bots name their own branches. Exempt each one explicitly on the day it is
-          # installed (standard section 7) rather than skipping every bot author:
-          # an explicit list fails CLOSED, so a new bot's PRs go red and someone adds
-          # the prefix. Skipping on user.type == 'Bot' would fail open and silently
-          # exempt every future bot from the standard.
-          #   renovate/**          - Renovate (Mend app)
-          #   changeset-release/** - changesets/action, via the caracal-lynx-releaser
-          #                          app. 9 of the last 100 data-gubbins PRs. Without
-          #                          this, every release PR reds the required check.
-          $botPrefixes = @('renovate/*', 'changeset-release/*')
-
-          $pattern = '^(?:(?:feat|feature|fix|perf|hotfix)/(?i:DAG|BCG)-\d+-[a-z0-9][a-z0-9._-]*|(?:refactor|docs|test|chore|ci|spike)/(?:(?i:DAG|BCG)-\d+-)?[a-z0-9][a-z0-9._-]*|release/v\d+\.\d+\.\d+)$'
-
-          foreach ($p in $botPrefixes) {
-            if ($branch -like $p) {
-              Write-Host "Branch '$branch' matches the bot prefix '$p' - exempt."
-              exit 0
-            }
-          }
-
-          # -cnotmatch, not -notmatch: PowerShell matches case-INSENSITIVELY by
-          # default, which would leave the lower-case slug rule and the closed prefix
-          # list unenforced. Only the issue key is deliberately lax, via (?i:).
-          if ($branch -cnotmatch $pattern) {
-            Write-Host "::error::Branch '$branch' does not match the branch naming standard."
-            Write-Host "  feat|feature|fix|perf|hotfix  require an issue key:  feat/DAG-142-parquet-writer"
-            Write-Host "  refactor|docs|test|chore|ci|spike             key optional"
-            Write-Host "  release/v1.4.0"
-            Write-Host "  Slug must be lower case. See caracal-lynx/standards git/branch-naming-standard.md."
-            exit 1
-          }
-
-          Write-Host "Branch '$branch' matches the naming standard."
-
-  release-age-excludes:
-    name: Release-age excludes
-    # DAG-380. Fails a PR that ADDS a version-pinned entry (`name@version`) to
-    # minimumReleaseAgeExclude in pnpm-workspace.yaml, unless Renovate opened the PR
-    # or it carries the `release-age-exclude-approved` label.
-    #
-    # Why: pnpm 12 repos run with minimumReleaseAgeStrict: false (DAG-376), because
-    # strict mode rejects the `pnpm update --no-save` that Renovate runs for every
-    # in-range update. Without strict mode, a LOCAL `pnpm install` or `pnpm add` that
-    # has to pick a version younger than minimumReleaseAge installs it and writes
-    # `name@version` into minimumReleaseAgeExclude, without a prompt. Once that line is
-    # committed, the `--frozen-lockfile` install in every job above reads the same
-    # exclude list and accepts the too-young version. The DAG-206 age gate is switched
-    # off for that package and nothing goes red. Only this job sees it.
-    #
-    # Deliberately NOT flagged:
-    #   - Pattern entries such as `@caracal-lynx/*`: hand-written policy, not pnpm output.
-    #   - Entries already on the base branch: only what this PR adds is checked.
-    #   - Renovate's PRs. From its pnpm runs Renovate commits only the lockfile, plus
-    #     a commented `name@version` entry on vulnerability-alert upgrades whose fix is
-    #     younger than the gate (updatePnpmWorkspace in renovate's
-    #     lib/modules/manager/npm/artifacts.ts). That entry is the intended exemption.
-    #     The author is matched on the exact login `renovate[bot]` (the `user.login`
-    #     on data-gubbins#148 and sluice-client-eribe#140), NOT on user.type == 'Bot'.
-    #     That check would fail open for every future bot, for the same reason
-    #     branch-name keeps an explicit prefix list.
-    #
-    # A separate job for the same reason as branch-name: nothing needs it except
-    # ci-success, so it reports in seconds without delaying any other job. No
-    # setup-node and no install: yq ships on ubuntu-latest (4.x, per the runner-images
-    # readme), and yq is all this needs.
-    #
-    # The label is read from the event payload, so after labelling, PUSH A NEW COMMIT
-    # (an empty one is fine). Adding a label does not start a run, because `labeled`
-    # is not a default pull_request activity type. Re-running the failed job does not
-    # help either: a re-run reuses the original event, and that event has no label.
-    # Verified on sluice-client-eribe#141, where attempt 2 failed exactly as attempt 1
-    # did.
-    if: ${{ github.event_name == 'pull_request' && inputs.package-manager == 'pnpm' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Reject new version-pinned minimumReleaseAgeExclude entries
+      - name: npm audit — production dependencies (blocking)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        # DAG-373. Both `pnpm audit` and `npm audit` exit 1 for "found a blocking
+        # advisory" AND for "could not reach the advisory service", so an npm incident
+        # presented as a security failure. On 2026-09-04 that failed PR #145 three
+        # times in 40 minutes and then reddened data-gubbins' master for ~28h, while
+        # the same command run locally in the same window exited 0.
+        #
+        # Three outcomes, tested in this order:
+        #
+        #   1. VERDICT. Every audit that reached the service prints "vulnerabilit(y|ies)".
+        #      Exit 1, not retried: a finding does not go away if you ask again.
+        #   2. TRANSPORT. The output carries a positive network signature (`transport`
+        #      below), or `timeout` killed the attempt. Retried.
+        #   3. NEITHER. The audit never ran — a missing lockfile, an option the package
+        #      manager no longer accepts, a config error. Exit 1 at once, not retried.
+        #
+        # v1.19.0 keyed on the verdict alone, so (3) fell into (2): a missing lockfile was
+        # retried for ~8 minutes and then blamed on npm's status page. pnpm 12 rejects
+        # unknown flags outright, so a flag rename in a Renovate-merged pnpm major would
+        # have read as an npm outage across the whole fleet (DAG-377). The cost of the
+        # split is deliberate: a transport error class missing from the pattern now fails
+        # on its first attempt instead of being retried — still closed, and the message
+        # says where to add it.
+        #
+        # FAIL CLOSED, and this is the property that matters: ALL THREE failure branches
+        # exit 1. Misclassification costs retries or a less precise message — it can
+        # never turn a red gate green. [SEC-05] is intact; the step only explains itself
+        # better. Do NOT add `|| true` or `continue-on-error` here (DAG-373, "Explicitly
+        # not the fix").
+        #
+        # The retry shape resolves DAG-373's own tension between "retry longer" (1)
+        # and "fail fast" (3): each ATTEMPT is capped below pnpm's ~4-minute internal
+        # budget, and the time is spent on MORE attempts across a wider window
+        # instead. An audit that succeeds on pnpm's first internal retry takes ~72s,
+        # so 120s keeps every realistic success and truncates the doomed ones.
         shell: bash
         env:
-          BASE: ${{ github.base_ref }}
-          # Through env:, never interpolated into the script body (see branch-name).
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'release-age-exclude-approved') }}
-          WORKSPACE_FILE: pnpm-workspace.yaml
+          AUDIT_CMD: ${{ inputs.package-manager == 'pnpm' && 'pnpm audit --prod --audit-level=high' || 'npm audit --omit=dev --audit-level=high' }}
+          ATTEMPTS: "3"
+          ATTEMPT_TIMEOUT: "120"
         run: |
-          set -euo pipefail
+          # Indexed per attempt; the `:-` default keeps this correct if ATTEMPTS grows.
+          backoff=(30 60)
 
-          # First, so this repo's Smoke run proves yq exists even though the fixture
-          # has no pnpm-workspace.yaml and exits at the next check.
-          echo "yq: $(yq --version)"
+          # Positive evidence that the advisory service was not reached. Captured from real
+          # output on 2026-09-11 (DAG-377) unless marked otherwise:
+          #   pnpm 12  ERR_PNPM_AUDIT_BAD_RESPONSE — HTTP 503 and TCP connect refused alike
+          #   pnpm 11  "error (503)" retry lines, TimeoutError — DAG-373's CI log, 2026-09-04
+          #   npm 11   "audit endpoint returned an error" — HTTP 503 and ECONNREFUSED alike
+          #   Node     errno names and "socket hang up" — listed, not each reproduced
+          transport='ERR_PNPM_AUDIT_BAD_RESPONSE|error \(5[0-9]{2}\)|TimeoutError|audit endpoint returned an error|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|socket hang up'
 
-          if [ ! -f "$WORKSPACE_FILE" ]; then
-            echo "No $WORKSPACE_FILE at the PR head, so there is no exclude list to check."
-            exit 0
-          fi
+          for i in $(seq 1 "$ATTEMPTS"); do
+            echo "::group::Audit attempt $i of $ATTEMPTS — $AUDIT_CMD"
+            set +e
+            out=$(timeout --kill-after=15s "${ATTEMPT_TIMEOUT}s" bash -c "$AUDIT_CMD" 2>&1)
+            code=$?
+            set -e
+            printf '%s\n' "$out"
+            echo "::endgroup::"
 
-          # One entry per line, trimmed, blanks dropped, sorted for comm. `// []`
-          # covers a missing key and an empty file alike.
-          entries() {
-            yq '(.minimumReleaseAgeExclude // []) | .[]' \
-              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' \
-              | sort -u
-          }
+            if [ "$code" -eq 0 ]; then
+              echo "Production dependencies are clean at the blocking threshold (high)."
+              exit 0
+            fi
 
-          head_list=$(entries < "$WORKSPACE_FILE")
-          base_list=""
-          if git cat-file -e "origin/${BASE}:${WORKSPACE_FILE}" 2>/dev/null; then
-            base_list=$(git show "origin/${BASE}:${WORKSPACE_FILE}" | entries)
-          fi
+            # Herestring, not a pipe: under `pipefail` a `printf | grep -q` pipeline
+            # reports grep's early exit as SIGPIPE (141) and the match is lost.
+            if grep -qi 'vulnerabilit' <<<"$out"; then
+              echo "::error title=Blocking advisory in production dependencies::The advisory service answered and reported a vulnerability at or above 'high' in production dependencies (exit $code). This is a real finding [SEC-05] — patch, bump, or add a bounded override. Do not bypass this gate."
+              exit 1
+            fi
 
-          added=$(comm -13 <(printf '%s\n' "$base_list" | sed '/^$/d') \
-                           <(printf '%s\n' "$head_list" | sed '/^$/d'))
+            if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+              reason="produced no response within ${ATTEMPT_TIMEOUT}s"
+            elif grep -qiE "$transport" <<<"$out"; then
+              reason="could not reach the advisory service (exit $code)"
+            else
+              echo "::error title=Audit did not run::'$AUDIT_CMD' exited $code with neither a verdict nor a recognised network error, so the production dependency tree is UNVERIFIED. Not retried: this looks deterministic, and re-running would only delay the same failure. The cause is in the output above — typically a missing lockfile, or an option the package manager no longer accepts after an upgrade. If it is in fact a network error, add its signature to the transport pattern in node-ci.yml (DAG-377)."
+              exit 1
+            fi
+            echo "::warning title=Advisory service did not answer::Attempt $i $reason. Treating this as transport, not as a security finding."
 
-          # Version-pinned means an `@` after the package name: `left-pad@1.3.0`,
-          # `@scope/pkg@1.0.0 || 1.0.1`. `@caracal-lynx/*` and bare `left-pad` are not.
-          pinned=$(grep -E '^@?[^@]+@' <<<"$added" || true)
+            if [ "$i" -lt "$ATTEMPTS" ]; then
+              wait_for="${backoff[$((i - 1))]:-60}"
+              echo "Retrying in ${wait_for}s."
+              sleep "$wait_for"
+            fi
+          done
 
-          if [ -z "$pinned" ]; then
-            echo "This PR adds no version-pinned entries to minimumReleaseAgeExclude."
-            exit 0
-          fi
-
-          echo "Version-pinned entries this PR adds to minimumReleaseAgeExclude:"
-          while IFS= read -r entry; do printf '  %s\n' "$entry"; done <<<"$pinned"
-
-          if [ "$PR_AUTHOR" = "renovate[bot]" ]; then
-            echo "::notice title=Release-age excludes::Renovate opened this PR. Its vulnerability-alert updates add these entries on purpose; review them with the fix."
-            exit 0
-          fi
-
-          if [ "$APPROVED" = "true" ]; then
-            echo "::notice title=Release-age excludes::Allowed by the release-age-exclude-approved label. The PR description must say why each entry is needed."
-            exit 0
-          fi
-
-          while IFS= read -r entry; do
-            [ -n "$entry" ] || continue
-            line=$(grep -nF -- "$entry" "$WORKSPACE_FILE" | head -n 1 | cut -d: -f1 || true)
-            echo "::error file=${WORKSPACE_FILE},line=${line:-1},title=New version-pinned release-age exclude::'${entry}' switches off the release-age gate for that version, in CI too: every --frozen-lockfile install accepts it even if it is younger than minimumReleaseAge. pnpm adds entries like this without asking when a local install has to pick a too-young version, because minimumReleaseAgeStrict is false (DAG-376). Remove it and let the version mature. If it is deliberate, say why in the PR, add the release-age-exclude-approved label, then push a new commit (an empty one is fine). Re-running this job will not work: a re-run reuses the original event, which has no label."
-          done <<<"$pinned"
+          echo "::error title=Could not reach the npm advisory service::Ran '$AUDIT_CMD' $ATTEMPTS times and never got a verdict, so the production dependency tree is UNVERIFIED. This is NOT a report of a vulnerability. Check https://status.npmjs.org, then re-run this job. If npm is healthy and this persists, the failure is real — see DAG-373."
           exit 1
+
+      - name: npm audit — full dependency tree (report-only, non-blocking)
+        # Dev/build-tool CVEs are surfaced here for visibility (and tracked by
+        # Renovate vulnerabilityAlerts) but do NOT block releases — only vulns
+        # in shipped/production deps gate. See DAG-67.
+        #
+        # Capped by the same per-attempt timeout but deliberately NOT retried: this
+        # step is advisory. Before DAG-373 it ran after the blocking step and burned a
+        # further ~4 minutes against an endpoint already known to be unreachable.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        env:
+          AUDIT_CMD: ${{ inputs.package-manager == 'pnpm' && 'pnpm audit --audit-level=high' || 'npm audit --audit-level=high' }}
+        run: timeout --kill-after=15s 120s bash -c "$AUDIT_CMD" || true
+
+  test:
+    name: Test (${{ matrix.os }})
+    if: ${{ inputs.run-test && !(inputs.light-release-pr && startsWith(github.head_ref, 'changeset-release/')) }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os-matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: inputs.package-manager == 'pnpm'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          node-version-file: ${{ inputs.node-version-file }}
+          cache: ${{ inputs.package-manager }}
+          registry-url: https://registry.npmjs.org
+      - name: Install dependencies
+        run: ${{ inputs.package-manager == 'pnpm' && 'pnpm install --frozen-lockfile' || 'npm ci' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
+      - name: Run tests
+        run: ${{ inputs.coverage && (inputs.package-manager == 'pnpm' && 'pnpm test:cov' || 'npm run test:cov') || (inputs.package-manager == 'pnpm' && 'pnpm test' || 'npm test') }}
+      - name: Upload coverage
+        if: inputs.coverage && matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage/
 
   ci-success:
     name: CI success
     # Single stable status check for branch-protection rulesets: green only when
     # every CI job above succeeded. Lets org rulesets require one context
     # ("ci / CI success") instead of brittle per-job/matrix names. See DAG-67.
+    # A SKIPPED test job (run-test: false, or a light release PR) counts as success.
     if: always()
-    needs: [lint, format, typecheck, test, build, security, changeset-required, branch-name, release-age-excludes]
+    needs: [checks, test]
     runs-on: ubuntu-latest
     steps:
       - name: Exactly one of node-version / node-version-file must be set
