@@ -118,6 +118,17 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_READ_TOKEN }}
       - name: Run lint
         run: ${{ inputs.package-manager == 'pnpm' && 'pnpm lint' || 'npm run lint' }}
+        env:
+          # Lint scripts may call the GitHub REST API (data-gubbins'
+          # check-stale-audit-ignores.mjs reads the Advisory API). Unauthenticated,
+          # that is 60 requests/hour per IP, and hosted runners share IPs with
+          # strangers, so the limit is exhausted by other people's jobs and lint goes
+          # red at random — it did on 2 of 10 data-gubbins PR runs on 2026-12-07.
+          # The job token raises it to 1,000/hour per repo. It is the caller's token
+          # under the caller's `permissions:` (contents: read), and checkout has
+          # already persisted the same token into .git/config for this job, so lint
+          # code gains no access it did not already have.
+          GH_TOKEN: ${{ github.token }}
 
   format:
     name: Format check
