@@ -10,7 +10,7 @@
   "rangeStrategy": "bump",
   "platformAutomerge": true,
   "prHourlyLimit": 4,
-  "prConcurrentLimit": 10,
+  "prConcurrentLimit": 3,
 
   "vulnerabilityAlerts": {
     "schedule": ["at any time"],
