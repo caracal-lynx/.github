@@ -59,6 +59,10 @@ jobs:
       # that script, which skipping it does not.
       # This exercises the script. The changeset-verdict job below asserts its verdict.
       require-changeset: true
+      # On so its expressions are evaluated on every smoke run. The head branch here is
+      # never changeset-release/*, so the full Checks job and the Test job still run;
+      # this only proves the condition parses and does not skip what it should not.
+      light-release-pr: true
       # require-dist left at its default (true) so the dist assertion is exercised —
       # the fixture's build script writes dist/smoke.txt for exactly that reason.
 
