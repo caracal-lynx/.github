@@ -157,7 +157,7 @@ jobs:
 
       - name: Create release PR or publish
         id: changesets
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           # Use `pnpm run <script>`, not `pnpm <script>`: `version` is a built-in
           # pnpm command (bump-the-version, needs a semver arg) so bare `pnpm version`
@@ -206,7 +206,7 @@ jobs:
       # See DAG-74.
       - name: Sync release to Linear
         if: ${{ inputs.sync-linear && steps.changesets.outputs.published == 'true' }}
-        uses: linear/linear-release-action@48a14a588ae0eb6ac3703d3fce6ef25abb1ca48d # v0.18.5
+        uses: linear/linear-release-action@eaf8d4045a5a3c93622c61803982954f17206b2f # v0.18.6
         with:
           access_key: ${{ secrets.LINEAR_ACCESS_KEY }}
           # Name the Linear release after the published version (else it's "no version
