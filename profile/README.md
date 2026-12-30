@@ -11,7 +11,7 @@ companies in North Cumbria, Dumfries and Galloway, and the Scottish Borders.
 
 A product family unified by the [Frictionless Data Package](https://specs.frictionlessdata.io/data-package/) as the contract between tools:
 
-- **[Sluice](https://github.com/caracal-lynx/sluice)** — config-driven ETL toolkit for ERP data migrations. Extract from legacy SQL / CSV / Excel / REST sources, validate against data-quality rules, transform via mappings + lookups + expressions, load to IFS, Business Central, BlueCherry, or generic CSV/JSON.
+- **[Sluice](https://github.com/data-gubbins/sluice)** — config-driven ETL toolkit for ERP data migrations. Extract from legacy SQL / CSV / Excel / REST sources, validate against data-quality rules, transform via mappings + lookups + expressions, load to IFS, Business Central, BlueCherry, or generic CSV/JSON.
 - **Spigot** *(in development)* — extract from a source → Frictionless Data Package.
 - **Dredge** *(in development)* — source discovery and profiling.
 
