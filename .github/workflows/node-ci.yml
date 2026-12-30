@@ -161,7 +161,7 @@ jobs:
           #                          this, every release PR reds the required check.
           $botPrefixes = @('renovate/*', 'changeset-release/*')
 
-          $pattern = '^(?:(?:feat|feature|fix|perf|hotfix)/(?i:DAG|BCG)-\d+-[a-z0-9][a-z0-9._-]*|(?:refactor|docs|test|chore|ci|spike)/(?:(?i:DAG|BCG)-\d+-)?[a-z0-9][a-z0-9._-]*|release/v\d+\.\d+\.\d+)$'
+          $pattern = '^(?:(?:feat|feature|fix|perf|hotfix)/(?i:DAG|BCG|INT)-\d+-[a-z0-9][a-z0-9._-]*|(?:refactor|docs|test|chore|ci|spike)/(?:(?i:DAG|BCG|INT)-\d+-)?[a-z0-9][a-z0-9._-]*|release/v\d+\.\d+\.\d+)$'
 
           foreach ($p in $botPrefixes) {
             if ($branch -like $p) {
@@ -175,7 +175,7 @@ jobs:
           # list unenforced. Only the issue key is deliberately lax, via (?i:).
           if ($branch -cnotmatch $pattern) {
             Write-Host "::error::Branch '$branch' does not match the branch naming standard."
-            Write-Host "  feat|feature|fix|perf|hotfix  require an issue key:  feat/DAG-142-parquet-writer"
+            Write-Host "  feat|feature|fix|perf|hotfix  require a DAG, BCG or INT issue key:  feat/DAG-142-parquet-writer"
             Write-Host "  refactor|docs|test|chore|ci|spike             key optional"
             Write-Host "  release/v1.4.0"
             Write-Host "  Slug must be lower case. See caracal-lynx/standards git/branch-naming-standard.md."
